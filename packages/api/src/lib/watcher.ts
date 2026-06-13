@@ -22,7 +22,7 @@ function ruleMatches(rule: Rule, tx: ScanTx): boolean {
   if (tx.status !== "ok") return false;
   if (rule.match_type === "address_receives" && to !== addr) return false;
   if (rule.match_type === "address_sends" && from !== addr) return false;
-  if (rule.match_type === "contract_called" && to !== addr) return false;
+  if (rule.match_type === "contract_called" && (to !== addr || !tx.method)) return false;
   if (rule.min_value_wei) {
     try {
       if (BigInt(tx.value) < BigInt(rule.min_value_wei)) return false;
@@ -30,6 +30,16 @@ function ruleMatches(rule: Rule, tx: ScanTx): boolean {
       // skip on parse error
     }
   }
+  return true;
+}
+
+function hasPendingRetry(ruleId: string, txHash: string): boolean {
+  const row = db
+    .prepare("SELECT status, attempts, next_attempt_at FROM deliveries WHERE rule_id = ? AND tx_hash = ?")
+    .get(ruleId, txHash) as Pick<DeliveryRow, "status" | "attempts" | "next_attempt_at"> | undefined;
+  if (!row || row.status === "ok") return false;
+  if (row.attempts >= WEBHOOK_MAX_ATTEMPTS) return false;
+  if (row.next_attempt_at && row.next_attempt_at > Date.now()) return false;
   return true;
 }
 
@@ -161,7 +171,7 @@ async function tickOnce() {
       const txs = await getAddressTxs(rule.address);
       const matched = txs.filter((tx) => ruleMatches(rule, tx));
       for (const tx of matched) {
-        if (tx.block_number > rule.last_seen_block) {
+        if (tx.block_number > rule.last_seen_block || hasPendingRetry(rule.id, tx.hash)) {
           await deliver(rule, tx);
         }
       }
